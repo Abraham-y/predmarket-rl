@@ -136,6 +136,24 @@ def _diagnose(args) -> None:
             f"binary={binary!s:<5} token={tok!s:<5} endDate={end!s:<5} vol={vol:,.0f}"
         )
 
+    # Probe the CLOB price-history call on the first market that has a token, timed.
+    print("\nProbing CLOB price-history on one market:")
+    for m in raw:
+        tok = yes_token_id_from_market(m)
+        if not tok:
+            continue
+        start_ts, close_ts = adapter._market_window(m)
+        t0 = time.perf_counter()
+        try:
+            hist = adapter._price_history(tok, start_ts, close_ts)
+            dt = time.perf_counter() - t0
+            print(f"  {str(m.get('slug') or m.get('id'))[:40]}: {len(hist)} points in {dt:.1f}s")
+            if hist:
+                print(f"  first={hist[0]}  last={hist[-1]}")
+        except RuntimeError as e:
+            print(f"  FAILED in {time.perf_counter()-t0:.1f}s: {e}")
+        break
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)

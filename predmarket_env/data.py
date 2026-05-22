@@ -309,6 +309,7 @@ class PolymarketAdapter(MarketDataAdapter):
         fidelity_minutes: int = 60,
         min_volume: float = 0.0,
         timeout: float = 20.0,
+        history_timeout: float = 12.0,
     ) -> None:
         self.base_url = (base_url or self.BASE_URL).rstrip("/")
         self.clob_url = (clob_url or self.CLOB_URL).rstrip("/")
@@ -320,11 +321,12 @@ class PolymarketAdapter(MarketDataAdapter):
         # volume up front is what makes the backtest funnel actually fill.
         self.min_volume = min_volume
         self.timeout = timeout
+        self.history_timeout = history_timeout  # shorter; one slow market shouldn't stall the run
 
-    def _get_json(self, url: str):
+    def _get_json(self, url: str, timeout: float | None = None):
         req = urllib.request.Request(url, headers=self.HEADERS)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:  # pragma: no cover - needs network
             body = ""
@@ -337,10 +339,13 @@ class PolymarketAdapter(MarketDataAdapter):
                 "but rejected the request (a blocked User-Agent, rate limiting, or "
                 f"changed params). Body: {body!r}"
             ) from e
-        except urllib.error.URLError as e:  # pragma: no cover - needs network
+        except OSError as e:  # pragma: no cover - needs network
+            # Covers URLError (no DNS/TLS), socket TimeoutError (read timed out),
+            # and connection resets. urllib does not wrap read timeouts in URLError.
+            reason = getattr(e, "reason", e)
             raise RuntimeError(
-                f"Could not reach Polymarket at {url} ({e.reason}). No network / DNS / "
-                "TLS path -- run where outbound HTTPS is allowed."
+                f"Could not complete request to {url} ({reason}). Network down, timeout, "
+                "or the endpoint is unreachable -- run where outbound HTTPS works."
             ) from e
 
     def _get_markets(self, closed: bool, limit: int) -> list[dict]:
@@ -377,7 +382,10 @@ class PolymarketAdapter(MarketDataAdapter):
             params["endTs"] = int(end_ts)
         else:
             params["interval"] = "max"
-        payload = self._get_json(f"{self.clob_url}/prices-history?" + urllib.parse.urlencode(params))
+        payload = self._get_json(
+            f"{self.clob_url}/prices-history?" + urllib.parse.urlencode(params),
+            timeout=self.history_timeout,
+        )
         if isinstance(payload, dict):
             return payload.get("history", [])
         return payload or []
