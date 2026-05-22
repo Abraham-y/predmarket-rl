@@ -115,24 +115,6 @@ def verdict_from_leads(per_lead: dict, min_n: int) -> tuple[str, str]:
     return ("NO EDGE", f"edge held at only {n_edge}/{len(leads)} snapshot leads.")
 
 
-def _fetch_for_lead(args, lead_days: float):
-    adapter = PolymarketAdapter(
-        with_price_history=True,
-        snapshot_lead_seconds=lead_days * DAY,
-        min_volume=args.min_volume,
-    )
-    contracts = adapter.fetch_resolved(limit=args.limit)
-    # Keep markets that actually got a pre-resolution snapshot (not the degenerate
-    # settled 0/1) and have a close time for the temporal split. Filtering on the
-    # snapshot *flag* -- not a price range -- keeps legitimately near-certain
-    # pre-close prices instead of mistaking them for failed snapshots.
-    usable = [
-        c for c in contracts
-        if c.metadata.get("price_is_pre_resolution_snapshot") and c.metadata.get("close_time")
-    ]
-    return usable, adapter.last_stats
-
-
 def _diagnose(args) -> None:
     """Print the raw shape of a few markets so we can see why the funnel narrows
     (missing clobTokenIds -> no snapshot; non-binary -> skipped; etc.)."""
@@ -190,26 +172,31 @@ def main() -> None:
         train, test = temporal_split(contracts, args.test_frac)
         per_lead["synthetic"] = evaluate_split(train, test, args.half_spread, args.fee, args.seed)
     else:
-        print(f"Fetching resolved Polymarket markets at leads {leads} days (needs network)...\n")
-        for lead in leads:
-            try:
-                contracts, fstats = _fetch_for_lead(args, lead)
-            except RuntimeError as e:
-                print(f"{e}\n")
-                raise SystemExit(1)
-            print(
-                f"lead {lead:g}d funnel: raw={fstats['raw']} -> binary={fstats['binary']} "
-                f"-> resolved={fstats['resolved']} -> snapshotted={fstats['snapshotted']} "
-                f"-> usable={len(contracts)}"
-            )
+        print(f"Fetching resolved Polymarket markets at leads {leads} days (needs network)...")
+        adapter = PolymarketAdapter(min_volume=args.min_volume)
+        leads_seconds = [d * DAY for d in leads]
+        try:
+            by_lead = adapter.fetch_resolved_multilead(args.limit, leads_seconds)
+        except RuntimeError as e:
+            print(f"{e}\n")
+            raise SystemExit(1)
+        s = adapter.last_stats
+        print(
+            f"funnel: raw={s['raw']} -> binary={s['binary']} -> resolved={s['resolved']} "
+            f"-> with_history={s['with_history']} (snapshot_errors={s['snapshot_errors']})\n"
+        )
+        for lead, lead_s in zip(leads, leads_seconds):
+            contracts = by_lead[lead_s]
+            print(f"  lead {lead:g}d: usable={len(contracts)}")
             if len(contracts) < 10:
                 print(
-                    f"  too few usable markets at lead {lead:g}d. If 'snapshotted' is ~0 the "
-                    "CLOB price history isn't resolving -- run with --diagnose 10 to inspect.\n"
+                    "    too few usable markets. If 'with_history' is ~0 the CLOB price "
+                    "history isn't resolving; if high but usable is low, lower --min-volume.\n"
                 )
                 continue
             train, test = temporal_split(contracts, args.test_frac)
             per_lead[f"{lead:g}d"] = evaluate_split(train, test, args.half_spread, args.fee, args.seed)
+        print()
 
     if not per_lead:
         print("No usable data at any lead. Increase --limit or check connectivity.")

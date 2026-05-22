@@ -293,7 +293,7 @@ class PolymarketAdapter(MarketDataAdapter):
 
     BASE_URL = "https://gamma-api.polymarket.com"
     CLOB_URL = "https://clob.polymarket.com"
-    PAGE_SIZE = 500  # Gamma caps `limit` per request, so we paginate with `offset`.
+    PAGE_SIZE = 100  # Gamma caps `limit` per request at 100, so we paginate with `offset`.
     # A browser-like User-Agent: the default Python-urllib UA is Cloudflare-blocked (403).
     HEADERS = {
         "Accept": "application/json",
@@ -367,30 +367,105 @@ class PolymarketAdapter(MarketDataAdapter):
                 break  # last (partial) page
         return results[:limit]
 
-    def _price_history(self, token_id: str) -> list[dict]:
-        payload = self._get_json(
-            f"{self.clob_url}/prices-history?"
-            + urllib.parse.urlencode({"market": token_id, "interval": "max", "fidelity": self.fidelity_minutes})
+    def _price_history(self, token_id: str, start_ts=None, end_ts=None) -> list[dict]:
+        """YES-token price history from the CLOB. For long-closed markets the
+        relative `interval=max` returns nothing, so query an explicit
+        startTs/endTs window when both are known."""
+        params: dict = {"market": token_id, "fidelity": self.fidelity_minutes}
+        if start_ts is not None and end_ts is not None:
+            params["startTs"] = int(start_ts)
+            params["endTs"] = int(end_ts)
+        else:
+            params["interval"] = "max"
+        payload = self._get_json(f"{self.clob_url}/prices-history?" + urllib.parse.urlencode(params))
+        if isinstance(payload, dict):
+            return payload.get("history", [])
+        return payload or []
+
+    @staticmethod
+    def _market_window(market: dict) -> tuple[Optional[float], Optional[float]]:
+        """(start, close) unix seconds for a market; start falls back to ~400d
+        before close if no start date is present."""
+        close_ts = parse_iso_to_unix(
+            market.get("endDate") or market.get("endDateIso") or market.get("closedTime")
         )
-        return payload.get("history", []) if isinstance(payload, dict) else []
+        start_ts = parse_iso_to_unix(
+            market.get("startDate") or market.get("startDateIso") or market.get("createdAt")
+        )
+        if close_ts is not None and start_ts is None:
+            start_ts = close_ts - 400 * 86_400.0
+        return start_ts, close_ts
 
     def _apply_price_snapshot(self, contract: Contract, market: dict) -> bool:
         """Replace a resolved contract's degenerate settled price with a real
-        pre-resolution snapshot, in place. Returns True if a snapshot was
-        applied; best-effort, leaves the price unchanged (returns False) if the
-        token id or price history is unavailable."""
+        pre-resolution snapshot, in place. Returns True if applied; best-effort
+        (returns False, never raises) if the token id, window, or history is
+        unavailable."""
         token_id = yes_token_id_from_market(market)
-        if token_id is None:
+        start_ts, close_ts = self._market_window(market)
+        if token_id is None or close_ts is None:
             return False
-        close_ts = parse_iso_to_unix(market.get("endDate") or market.get("endDateIso") or market.get("closedTime"))
-        target_ts = (close_ts - self.snapshot_lead_seconds) if close_ts is not None else None
-        snap = price_from_history(self._price_history(token_id), target_ts)
+        try:
+            hist = self._price_history(token_id, start_ts, close_ts)
+        except RuntimeError:
+            return False
+        snap = price_from_history(hist, close_ts - self.snapshot_lead_seconds)
         if snap is None:
             return False
         contract.market_price = float(np.clip(snap, 1e-6, 1 - 1e-6))
         contract.metadata["price_is_pre_resolution_snapshot"] = True
         contract.metadata["snapshot_lead_seconds"] = self.snapshot_lead_seconds
         return True
+
+    def fetch_resolved_multilead(self, limit: int, leads_seconds: list[float]) -> dict[float, list[Contract]]:
+        """Fetch resolved markets once, fetch each YES-token price history once,
+        and derive a contract set for every snapshot lead from that single
+        history. Far fewer CLOB calls than fetching per lead, and the same
+        markets appear at every lead. Records a funnel in `self.last_stats`.
+        """
+        raw = self._get_markets(closed=True, limit=limit)
+        out: dict[float, list[Contract]] = {lead: [] for lead in leads_seconds}
+        stats = {"raw": len(raw), "binary": 0, "resolved": 0, "with_history": 0, "snapshot_errors": 0}
+        for m in raw:
+            base = contract_from_polymarket_market(m)
+            if base is None:
+                continue
+            stats["binary"] += 1
+            if not base.is_resolved:
+                continue
+            stats["resolved"] += 1
+            token_id = yes_token_id_from_market(m)
+            start_ts, close_ts = self._market_window(m)
+            if token_id is None or close_ts is None:
+                continue
+            try:
+                hist = self._price_history(token_id, start_ts, close_ts)
+            except RuntimeError:
+                stats["snapshot_errors"] += 1
+                continue
+            if not hist:
+                continue
+            stats["with_history"] += 1
+            for lead in leads_seconds:
+                snap = price_from_history(hist, close_ts - lead)
+                if snap is None:
+                    continue
+                out[lead].append(
+                    Contract(
+                        id=base.id,
+                        features=base.features.copy(),
+                        market_price=float(np.clip(snap, 1e-6, 1 - 1e-6)),
+                        resolution=base.resolution,
+                        context=base.context,
+                        metadata={
+                            **base.metadata,
+                            "price_is_pre_resolution_snapshot": True,
+                            "snapshot_lead_seconds": lead,
+                        },
+                    )
+                )
+        self.last_stats = stats
+        return out
 
     def _fetch(self, closed: bool, limit: int, snapshot: bool) -> list[Contract]:
         markets = self._get_markets(closed=closed, limit=limit)
