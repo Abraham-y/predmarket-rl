@@ -186,7 +186,11 @@ def test_yes_token_id_and_iso():
         "endDate": "2026-01-01T00:00:00Z",
     }
     assert yes_token_id_from_market(market) == "tokYES"
-    assert yes_token_id_from_market({"outcomes": '["A","B"]', "clobTokenIds": '["x","y"]'}) is None
+    # Any 2-outcome market is binary with the first outcome as the positive side
+    # (Over/Under, team-vs-team, ...), so A/B -> token of outcome 0.
+    assert yes_token_id_from_market({"outcomes": '["A","B"]', "clobTokenIds": '["x","y"]'}) == "x"
+    # 3-outcome markets are not binary -> no token.
+    assert yes_token_id_from_market({"outcomes": '["A","B","C"]', "clobTokenIds": '["x","y","z"]'}) is None
     assert parse_iso_to_unix("2026-01-01T00:00:00Z") is not None
     assert parse_iso_to_unix(None) is None
 

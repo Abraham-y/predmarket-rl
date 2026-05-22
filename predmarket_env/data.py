@@ -151,13 +151,15 @@ def _to_float(value, default: float = 0.0) -> float:
 
 
 def _binary_yes_index(market: dict) -> Optional[int]:
-    """Index of the YES outcome for a binary Yes/No market, or None if the
-    market is not a clean two-way Yes/No. Shared by the contract mapper and the
-    token-id lookup so they always agree on which side is YES."""
+    """Index of the positive ("YES") outcome for a 2-outcome market, or None if
+    the market is not binary. Prefers an explicit "yes"; otherwise treats the
+    first outcome as the positive class, so Over/Under, team-vs-team, and other
+    two-way markets are usable binary contracts (YES = outcomes[idx]). Shared by
+    the contract mapper and the token-id lookup so they always agree."""
     outcomes = [str(o).strip().lower() for o in _as_list(market.get("outcomes"))]
-    if len(outcomes) != 2 or "yes" not in outcomes:
+    if len(outcomes) != 2:
         return None
-    return outcomes.index("yes")
+    return outcomes.index("yes") if "yes" in outcomes else 0
 
 
 def yes_token_id_from_market(market: dict) -> Optional[str]:
@@ -305,6 +307,7 @@ class PolymarketAdapter(MarketDataAdapter):
         with_price_history: bool = True,
         snapshot_lead_seconds: float = 86_400.0,  # one day before close
         fidelity_minutes: int = 60,
+        min_volume: float = 0.0,
         timeout: float = 20.0,
     ) -> None:
         self.base_url = (base_url or self.BASE_URL).rstrip("/")
@@ -312,6 +315,10 @@ class PolymarketAdapter(MarketDataAdapter):
         self.with_price_history = with_price_history
         self.snapshot_lead_seconds = snapshot_lead_seconds
         self.fidelity_minutes = fidelity_minutes
+        # Server-side liquidity filter. Illiquid markets have no CLOB price
+        # history, so a pre-resolution snapshot is impossible -- filtering by
+        # volume up front is what makes the backtest funnel actually fill.
+        self.min_volume = min_volume
         self.timeout = timeout
 
     def _get_json(self, url: str):
@@ -346,9 +353,11 @@ class PolymarketAdapter(MarketDataAdapter):
                 "closed": str(closed).lower(),
                 "limit": want,
                 "offset": len(results),
-                "order": "volume",
+                "order": "volumeNum",
                 "ascending": "false",
             }
+            if self.min_volume > 0:
+                params["volume_num_min"] = self.min_volume
             payload = self._get_json(f"{self.base_url}/markets?" + urllib.parse.urlencode(params))
             batch = payload.get("data", payload) if isinstance(payload, dict) else payload
             if not batch:

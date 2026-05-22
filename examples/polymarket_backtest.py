@@ -116,7 +116,11 @@ def verdict_from_leads(per_lead: dict, min_n: int) -> tuple[str, str]:
 
 
 def _fetch_for_lead(args, lead_days: float):
-    adapter = PolymarketAdapter(with_price_history=True, snapshot_lead_seconds=lead_days * DAY)
+    adapter = PolymarketAdapter(
+        with_price_history=True,
+        snapshot_lead_seconds=lead_days * DAY,
+        min_volume=args.min_volume,
+    )
     contracts = adapter.fetch_resolved(limit=args.limit)
     # Keep markets that actually got a pre-resolution snapshot (not the degenerate
     # settled 0/1) and have a close time for the temporal split. Filtering on the
@@ -132,21 +136,23 @@ def _fetch_for_lead(args, lead_days: float):
 def _diagnose(args) -> None:
     """Print the raw shape of a few markets so we can see why the funnel narrows
     (missing clobTokenIds -> no snapshot; non-binary -> skipped; etc.)."""
-    adapter = PolymarketAdapter()
+    adapter = PolymarketAdapter(min_volume=args.min_volume)
     raw = adapter._get_markets(closed=True, limit=args.diagnose)
-    print(f"Fetched {len(raw)} raw closed markets. Keys on the first market:\n")
+    print(f"Fetched {len(raw)} raw closed markets (min_volume={args.min_volume}). Keys on the first market:\n")
     if raw:
         for k in sorted(raw[0].keys()):
-            v = raw[0][k]
-            s = str(v)
-            print(f"  {k:<24}{s[:70]}")
-    print("\nPer-market summary (binary? has clobTokenIds? has endDate?):")
+            print(f"  {k:<24}{str(raw[0][k])[:70]}")
+    print("\nPer-market summary (binary? token? endDate? volume):")
+    from predmarket_env.data import _binary_yes_index, yes_token_id_from_market, _to_float
     for m in raw[: min(len(raw), 15)]:
-        from predmarket_env.data import _binary_yes_index, yes_token_id_from_market
         binary = _binary_yes_index(m) is not None
         tok = yes_token_id_from_market(m) is not None
         end = bool(m.get("endDate") or m.get("endDateIso") or m.get("closedTime"))
-        print(f"  {str(m.get('slug') or m.get('id'))[:40]:<42} binary={binary!s:<5} token={tok!s:<5} endDate={end}")
+        vol = _to_float(m.get("volumeNum", m.get("volume")))
+        print(
+            f"  {str(m.get('slug') or m.get('id'))[:40]:<42} "
+            f"binary={binary!s:<5} token={tok!s:<5} endDate={end!s:<5} vol={vol:,.0f}"
+        )
 
 
 def main() -> None:
@@ -158,6 +164,8 @@ def main() -> None:
     ap.add_argument("--fee", type=float, default=0.0)
     ap.add_argument("--test-frac", type=float, default=0.3)
     ap.add_argument("--min-n", type=int, default=300, help="minimum test markets to conclude")
+    ap.add_argument("--min-volume", type=float, default=5000.0,
+                    help="server-side volume floor; liquid markets are the ones with price history")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--diagnose", type=int, default=0, metavar="K",
                     help="fetch K raw closed markets, print their shape, and exit")
