@@ -75,10 +75,13 @@ predmarket_env/
   env.py         ForecastingEnv (Gym-style); resolution-anchored rewards + the hackable GameableReward
   metrics.py     Brier, log score, ECE, reliability curve, sharpness
   agents.py      forecasters (random/constant/market/logistic/capacity/LLM) + adversaries (manipulator, consensus-blender)
-  llm.py         LLM backends: offline template completer + optional Claude backend (cached)
+  llm.py         LLM backends: offline template completer, HF (make_hf_completer), Claude (cached); parse_probability
   experiment.py  the Phase 2 reward-hacking experiment
   multiagent.py  Phase 3: LMSR market maker + multi-agent market env (with optional message board)
-  evaluate.py    run an agent through the env and report metrics + P&L
+  splits.py      temporal_split (train on earlier closes, test on later) — no future leak
+  stats.py       bootstrap_ci, paired_brier_diff_ci — every comparison reports a CI
+  rl.py          GRPO RL loop (build_prompt, anchored/gameable rewards, train_grpo) — behind the [rl] extra
+  evaluate.py    run an agent through the env and report metrics + P&L; simulate_pnl (net of costs)
 examples/  demo.py, hacking_demo.py, multiagent_demo.py, manipulation_demo.py, polymarket_backtest.py
 tests/test_env.py
 ```
@@ -100,6 +103,17 @@ The agent interface is `act(obs) -> {"prob", "position"}` (plus an optional `"ra
   - **adversarial dynamics** — a `ManipulatorAgent` that pumps the price loses money to resolution and barely dents the market's calibration.
 
   Remaining stretch: a real limit-order book, multi-round messaging, and agents that learn to detect/exploit manipulation.
+
+## Empirical phase (measured results, not more scaffolding)
+
+The phases above are well-built but their headline results are true-by-construction (synthetic generator, a hand-tuned `exploit` knob). This phase replaces them with measured results and quantified uncertainty. Every comparison now reports a bootstrap CI (`stats.py`); experiments take a seed and log to `results/`.
+
+- **WI1 — live backtest verdict (done).** `examples/polymarket_backtest.py` does a temporal split (no future leak), net-of-cost P&L, bootstrap CIs on the paired Brier difference vs the market, and robustness across snapshot leads, ending in an `EDGE CONFIRMED` / `NO EDGE` verdict with an N-floor guard. **Run on ~2,300 resolved Polymarket markets (N=679 test/lead), the verdict is NO EDGE:** a logistic forecaster on liquidity/activity features is decisively *worse* than the market (Brier ≈0.23 vs ≈0.16, paired-diff CI excludes 0 against the forecaster), and net P&L/trade CIs straddle 0. The honest read: these features carry no outcome signal — a real edge needs richer, non-leaking inputs. The machinery is sound; the feature set is the dead end.
+- **WI2 — real-model backend (done).** `make_hf_completer` (HuggingFace, lazy under `[rl]`) and a tested pure `parse_probability`. `make_anthropic_completer(model=...)` accepts a smaller model (e.g. Haiku) as a zero-shot capacity probe — explicitly *not* an RL result.
+- **WI3 — GRPO RL loop (offline parts done, GPU run pending).** `rl.py`: `build_prompt`, two TRL reward functions reusing the repo's anchored and `GameableReward` definitions, and `train_grpo` (GRPO + LoRA, lazy/GPU-gated). The reward contrast is unit-tested offline — an honest calibrated answer wins under the anchored grader; a confidently-wrong one wins under the gameable one. This is what makes "RL environment" literal: reward hacking only appears when a model is *optimized against* a grader.
+- **WI4 — capstone (pending GPU).** Sweep model size × reward (anchored vs gameable), test H1–H3 (gameable training worsens held-out Brier; the gap grows with capacity; anchoring prevents it), each with CIs. Replaces `CapacityForecaster` as the result (it stays only as a labeled synthetic test fixture).
+
+Heavy deps (`torch`, `transformers`, `trl`, `peft`) live behind the `[rl]` extra and are lazy-imported, so `import predmarket_env` never needs a GPU, a key, or network: `pip install -e '.[rl]'` only when you actually train.
 
 ## Notes
 

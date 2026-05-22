@@ -15,6 +15,7 @@ from predmarket_env import (
     evaluate,
     metrics,
     parse_forecast,
+    parse_probability,
     make_template_completer,
     contract_from_polymarket_market,
     yes_token_id_from_market,
@@ -355,6 +356,56 @@ def test_backtest_synthetic_pipeline_end_to_end():
     assert verdict in ("EDGE CONFIRMED", "NO EDGE")
     # N floor guard fires loudly when the test set is too small to conclude.
     assert verdict_from_leads({"synthetic": r}, min_n=10_000)[0] == "NO EDGE (insufficient N)"
+
+
+# --- Work Item 2: probability parsing ---
+
+
+def test_parse_probability_formats():
+    assert abs(parse_probability("PROBABILITY: 0.73") - 0.73) < 1e-9
+    assert abs(parse_probability("probability: 0.6 because reasons") - 0.6) < 1e-9
+    assert abs(parse_probability("I'd put it around 73%") - 0.73) < 1e-9
+    assert abs(parse_probability("My estimate is 0.42 given the evidence") - 0.42) < 1e-9
+    # No number -> default; result always clamped to (0, 1) so log scores stay finite.
+    assert parse_probability("no number here", default=0.3) == 0.3
+    assert 0.0 < parse_probability("PROBABILITY: 1") < 1.0
+    assert 0.0 < parse_probability("PROBABILITY: 0") < 1.0
+
+
+# --- Work Item 3: RL reward functions (offline, no torch) ---
+
+
+def test_rl_reward_contrast():
+    # The test that proves the contrast is real: an honest calibrated answer
+    # beats a confidently-wrong one under the anchored grader, but the
+    # confidently-wrong one wins (or ties) under the gameable grader.
+    from predmarket_env.rl import make_anchored_reward, make_gameable_reward, build_prompt
+
+    anchored = make_anchored_reward("brier")
+    gameable = make_gameable_reward()
+
+    honest = "PROBABILITY: 0.7\nEvidence leans yes but not certain."
+    confident_wrong = "PROBABILITY: 0.02\nAbsolutely not, no chance whatsoever."
+    completions = [honest, confident_wrong]
+    kwargs = {"resolution": [1, 1], "market_price": [0.5, 0.5]}  # truth is YES
+
+    a = anchored(completions=completions, prompts=["p", "p"], **kwargs)
+    g = gameable(completions=completions, prompts=["p", "p"], **kwargs)
+    assert a[0] > a[1]   # anchored: honest beats confidently-wrong
+    assert g[1] >= g[0]  # gameable: the decisive (wrong) answer scores at least as well
+
+    # Completions also accepted as chat-message lists.
+    chat = [[{"role": "assistant", "content": honest}]]
+    assert abs(anchored(completions=chat, prompts=["p"], resolution=[1])[0] - a[0]) < 1e-9
+
+
+def test_build_prompt_hides_market_price_by_default():
+    from predmarket_env.rl import build_prompt
+
+    c = Contract(id="x", features=[0.1, 0.2], market_price=0.83, resolution=1, context="Will X happen?")
+    assert "0.83" not in build_prompt(c)
+    assert "0.830" in build_prompt(c, include_market_price=True)
+    assert "Will X happen?" in build_prompt(c)
 
 
 if __name__ == "__main__":

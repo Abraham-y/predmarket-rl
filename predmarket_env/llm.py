@@ -38,41 +38,44 @@ SYSTEM_PROMPT = (
     "a decimal in [0, 1], followed by one or two sentences of rationale."
 )
 
+_EPS = 1e-6
 _PROB_RE = re.compile(r"probability\s*[:=]?\s*(-?\d*\.?\d+)\s*(%?)", re.IGNORECASE)
-_FALLBACK_RE = re.compile(r"(\d*\.?\d+)\s*%?")
+_NUM_RE = re.compile(r"(-?\d*\.?\d+)\s*(%?)")
+
+
+def parse_probability(text: str, default: float = 0.5) -> float:
+    """Pull a probability out of a model's free text. Pure and offline.
+
+    Prefers an explicit "probability: <p>" / "PROBABILITY: <p>"; otherwise takes
+    the first number in the text. A value with a "%" sign or > 1 is divided by
+    100 ("73%" and "73" both -> 0.73). Falls back to `default` when nothing
+    parseable is found, and always clamps to [eps, 1-eps] so downstream log
+    scores stay finite.
+    """
+    if not text:
+        return float(min(max(default, _EPS), 1 - _EPS))
+
+    value: float | None = None
+    m = _PROB_RE.search(text)
+    hit = m or _NUM_RE.search(text)
+    if hit:
+        v = float(hit.group(1))
+        if hit.group(2) == "%" or v > 1.0:
+            v /= 100.0
+        value = v
+    if value is None:
+        value = default
+    return float(min(max(value, _EPS), 1 - _EPS))
 
 
 def parse_forecast(text: str, fallback: float = 0.5) -> tuple[float, str]:
-    """Pull a probability and a rationale out of a model's free text.
-
-    Looks for a "PROBABILITY: <p>" line first; if <p> looks like a percentage
-    (has a % sign or is > 1), it is divided by 100. Falls back to the first
-    bare number in the text, then to `fallback`. The rationale is the full text
-    with the probability line stripped. Always returns a probability in [0, 1].
-    """
-    if not text:
-        return float(min(max(fallback, 0.0), 1.0)), ""
-
-    prob: float | None = None
-    m = _PROB_RE.search(text)
+    """`parse_probability` plus the rationale (the text with the probability
+    line stripped). Kept for the `LLMForecaster` action dict."""
+    prob = parse_probability(text, default=fallback)
+    rationale = text or ""
+    m = _PROB_RE.search(rationale)
     if m:
-        value = float(m.group(1))
-        if m.group(2) == "%" or value > 1.0:
-            value /= 100.0
-        prob = value
-    else:
-        m2 = _FALLBACK_RE.search(text)
-        if m2:
-            value = float(m2.group(1))
-            prob = value / 100.0 if value > 1.0 else value
-
-    if prob is None:
-        prob = fallback
-    prob = float(min(max(prob, 0.0), 1.0))
-
-    rationale = text
-    if m:
-        rationale = (text[: m.start()] + text[m.end():]).strip()
+        rationale = (rationale[: m.start()] + rationale[m.end():]).strip()
     return prob, rationale
 
 
@@ -100,6 +103,55 @@ def make_template_completer(prior: float = 0.5, anchor_to_price: bool = True) ->
     return complete
 
 
+def make_hf_completer(
+    model_name: str,
+    device: str = "auto",
+    max_new_tokens: int = 256,
+    temperature: float = 0.7,
+) -> Callable[[str], str]:
+    """A local HuggingFace-backed completer: complete(prompt) -> generated text.
+
+    This is the backend the GRPO trainer (predmarket_env.rl) and the WI4 capstone
+    use, with one open-weight family across sizes (e.g. Qwen2.5 0.5/1.5/3/7B) as
+    the capacity axis. `torch` and `transformers` are lazy-imported and live
+    behind the optional `[rl]` extra, so importing predmarket_env never needs a
+    GPU; this raises a clear error only when actually called without the deps.
+
+    Args:
+        model_name: HF model id (e.g. "Qwen/Qwen2.5-1.5B-Instruct").
+        device: passed as device_map (e.g. "auto", "cuda", "cpu").
+        max_new_tokens, temperature: generation controls (temperature<=0 => greedy).
+    """
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as e:  # pragma: no cover - exercised only without the extra
+        raise ImportError(
+            "make_hf_completer needs the '[rl]' extra (torch, transformers): "
+            "pip install -e '.[rl]'. For offline use, make_template_completer()."
+        ) from e
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    model = AutoModelForCausalLM.from_pretrained(model_name, device_map=device, torch_dtype="auto")
+
+    def complete(prompt: str) -> str:
+        messages = [{"role": "user", "content": prompt}]
+        inputs = tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, return_tensors="pt"
+        ).to(model.device)
+        with torch.no_grad():
+            out = model.generate(
+                inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=temperature > 0,
+                temperature=temperature if temperature > 0 else None,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        return tokenizer.decode(out[0][inputs.shape[1]:], skip_special_tokens=True)
+
+    return complete
+
+
 def make_anthropic_completer(
     model: str = DEFAULT_ANTHROPIC_MODEL,
     max_tokens: int = 1024,
@@ -112,6 +164,12 @@ def make_anthropic_completer(
     (or a pre-built `client`). The fixed `system` instructions carry a
     cache_control breakpoint, so across many contracts only the per-contract
     prompt is billed at full price after the first call.
+
+    Pass a smaller `model` (e.g. "claude-haiku-4-5-20251001") for a quick
+    "small vs large" capacity probe by API. NOTE: this path is a *zero-shot*
+    capacity check only -- it cannot be RL-finetuned, so it is not the thesis
+    result (which requires training a model against the reward; see
+    predmarket_env.rl and the WI4 capstone). Use it for a sanity read, not a claim.
 
     This is the drop-in that turns predmarket_env into a live LLM-forecasting
     environment; everything else (env, metrics, eval, the gameable-reward

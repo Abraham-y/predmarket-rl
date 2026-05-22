@@ -30,7 +30,9 @@ from .agents import (
 )
 from .llm import (
     parse_forecast,
+    parse_probability,
     make_template_completer,
+    make_hf_completer,
     make_anthropic_completer,
 )
 from .experiment import run_hacking_experiment, format_results
@@ -66,7 +68,9 @@ __all__ = [
     "ManipulatorAgent",
     "ConsensusBlender",
     "parse_forecast",
+    "parse_probability",
     "make_template_completer",
+    "make_hf_completer",
     "make_anthropic_completer",
     "run_hacking_experiment",
     "format_results",

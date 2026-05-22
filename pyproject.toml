@@ -9,6 +9,9 @@ dependencies = ["numpy", "scikit-learn", "matplotlib"]
 # Only needed for the real Claude-backed LLMForecaster; everything else runs
 # offline with no network. See predmarket_env/llm.py.
 llm = ["anthropic"]
+# Real-model backend + GRPO RL loop (WI2-WI4). Heavy, GPU-oriented, and lazy-
+# imported inside functions, so importing predmarket_env never requires these.
+rl = ["torch", "transformers", "trl", "peft", "datasets", "accelerate"]
 
 [tool.setuptools.packages.find]
 include = ["predmarket_env*"]
