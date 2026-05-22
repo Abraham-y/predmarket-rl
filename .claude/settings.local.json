@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(PYTHONPATH=. python3 tests/test_env.py)",
+      "Bash(PYTHONPATH=. python3 -c \"from predmarket_env import PolymarketAdapter; a=PolymarketAdapter\\(\\); print\\('HEADERS UA set:', 'User-Agent' in a.HEADERS\\); print\\('paginates via _get_markets:', hasattr\\(a,'_get_markets'\\)\\)\")",
+      "Bash(git add *)",
+      "Bash(git commit -q -m 'Fix PolymarketAdapter live access: browser UA \\(Cloudflare 403\\), HTTPError vs no-network messaging, offset pagination *)"
+    ]
+  }
+}

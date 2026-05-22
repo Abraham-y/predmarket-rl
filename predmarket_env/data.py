@@ -291,6 +291,12 @@ class PolymarketAdapter(MarketDataAdapter):
 
     BASE_URL = "https://gamma-api.polymarket.com"
     CLOB_URL = "https://clob.polymarket.com"
+    PAGE_SIZE = 500  # Gamma caps `limit` per request, so we paginate with `offset`.
+    # A browser-like User-Agent: the default Python-urllib UA is Cloudflare-blocked (403).
+    HEADERS = {
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (compatible; predmarket-rl/0.1; +https://github.com/)",
+    }
 
     def __init__(
         self,
@@ -309,20 +315,48 @@ class PolymarketAdapter(MarketDataAdapter):
         self.timeout = timeout
 
     def _get_json(self, url: str):
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        req = urllib.request.Request(url, headers=self.HEADERS)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:  # pragma: no cover - needs network
+            body = ""
+            try:
+                body = e.read(300).decode("utf-8", "replace")
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Polymarket returned HTTP {e.code} for {url}. The server is reachable "
+                "but rejected the request (a blocked User-Agent, rate limiting, or "
+                f"changed params). Body: {body!r}"
+            ) from e
         except urllib.error.URLError as e:  # pragma: no cover - needs network
             raise RuntimeError(
-                f"Could not reach Polymarket at {url} ({e}). This sandbox has no "
-                "network; run where outbound HTTPS is allowed."
+                f"Could not reach Polymarket at {url} ({e.reason}). No network / DNS / "
+                "TLS path -- run where outbound HTTPS is allowed."
             ) from e
 
-    def _get_markets(self, params: dict) -> list[dict]:
-        payload = self._get_json(f"{self.base_url}/markets?" + urllib.parse.urlencode(params))
-        # The endpoint returns a bare list, or {"data": [...]} depending on version.
-        return payload.get("data", payload) if isinstance(payload, dict) else payload
+    def _get_markets(self, closed: bool, limit: int) -> list[dict]:
+        """Fetch up to `limit` markets, paginating with `offset` (Gamma caps a
+        single request at ~PAGE_SIZE). Returns the raw market dicts."""
+        results: list[dict] = []
+        while len(results) < limit:
+            want = min(self.PAGE_SIZE, limit - len(results))
+            params = {
+                "closed": str(closed).lower(),
+                "limit": want,
+                "offset": len(results),
+                "order": "volume",
+                "ascending": "false",
+            }
+            payload = self._get_json(f"{self.base_url}/markets?" + urllib.parse.urlencode(params))
+            batch = payload.get("data", payload) if isinstance(payload, dict) else payload
+            if not batch:
+                break  # no more pages
+            results.extend(batch)
+            if len(batch) < want:
+                break  # last (partial) page
+        return results[:limit]
 
     def _price_history(self, token_id: str) -> list[dict]:
         payload = self._get_json(
@@ -347,9 +381,7 @@ class PolymarketAdapter(MarketDataAdapter):
             contract.metadata["snapshot_lead_seconds"] = self.snapshot_lead_seconds
 
     def _fetch(self, closed: bool, limit: int, snapshot: bool) -> list[Contract]:
-        markets = self._get_markets(
-            {"closed": str(closed).lower(), "limit": limit, "order": "volume", "ascending": "false"}
-        )
+        markets = self._get_markets(closed=closed, limit=limit)
         contracts: list[Contract] = []
         for m in markets:
             c = contract_from_polymarket_market(m)
