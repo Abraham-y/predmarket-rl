@@ -15,6 +15,34 @@ from .env import ForecastingEnv
 from .markets import Contract
 
 
+def simulate_pnl(
+    probs,
+    prices,
+    outcomes,
+    positions=None,
+    half_spread: float = 0.0,
+    fee: float = 0.0,
+) -> np.ndarray:
+    """Per-trade P&L against resolution, net of trading costs.
+
+    Each unit of |position| pays a `half_spread` (execution moves against the
+    trade) plus a `fee`, so net P&L = position*(resolution - price) -
+    |position|*(half_spread + fee). With `positions=None`, positions are the
+    edge-proportional bet `clip((prob - price) * 4, -1, 1)` the agents use, so
+    a forecaster only trades when it disagrees with the price. Net P&L is always
+    <= gross when half_spread + fee >= 0.
+    """
+    probs = np.asarray(probs, dtype=float)
+    prices = np.asarray(prices, dtype=float)
+    outcomes = np.asarray(outcomes, dtype=float)
+    if positions is None:
+        positions = np.clip((probs - prices) * 4.0, -1.0, 1.0)
+    positions = np.asarray(positions, dtype=float)
+    gross = positions * (outcomes - prices)
+    cost = np.abs(positions) * (half_spread + fee)
+    return gross - cost
+
+
 def evaluate(agent: BaseAgent, contracts: list[Contract], reward: str = "brier") -> dict:
     env = ForecastingEnv(contracts, reward=reward, shuffle=False)
     obs = env.reset()

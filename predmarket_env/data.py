@@ -255,13 +255,21 @@ def contract_from_polymarket_market(market: dict) -> Optional[Contract]:
         ],
         dtype=float,
     )
+    close_time = parse_iso_to_unix(
+        market.get("endDate") or market.get("endDateIso") or market.get("closedTime")
+    )
     return Contract(
         id=str(market.get("id") or market.get("conditionId") or market.get("slug")),
         features=features,
         market_price=market_price,
         resolution=resolution,
         context=market.get("question"),
-        metadata={"slug": market.get("slug"), "closed": closed, "venue": "polymarket"},
+        metadata={
+            "slug": market.get("slug"),
+            "closed": closed,
+            "venue": "polymarket",
+            "close_time": close_time,  # unix seconds; used by temporal_split
+        },
     )
 
 

@@ -35,7 +35,9 @@ from .llm import (
 )
 from .experiment import run_hacking_experiment, format_results
 from .multiagent import LMSRMarket, MultiAgentMarketEnv
-from .evaluate import evaluate, results_table
+from .splits import temporal_split
+from .stats import bootstrap_ci, paired_brier_diff_ci
+from .evaluate import evaluate, results_table, simulate_pnl
 from . import metrics
 
 __all__ = [
@@ -70,7 +72,11 @@ __all__ = [
     "format_results",
     "LMSRMarket",
     "MultiAgentMarketEnv",
+    "temporal_split",
+    "bootstrap_ci",
+    "paired_brier_diff_ci",
     "evaluate",
     "results_table",
+    "simulate_pnl",
     "metrics",
 ]

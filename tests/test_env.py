@@ -26,6 +26,10 @@ from predmarket_env import (
     MarketFollowerAgent,
     ManipulatorAgent,
     ConsensusBlender,
+    temporal_split,
+    bootstrap_ci,
+    paired_brier_diff_ci,
+    simulate_pnl,
 )
 from predmarket_env.markets import Contract
 
@@ -265,6 +269,88 @@ def test_consensus_blender_uses_message_board():
     # Without a consensus on the board it falls back to the private belief unchanged.
     obs_no = {"id": "x", "features": np.zeros(8), "market_price": 0.5}
     assert blender.act(obs_no)["prob"] == base.act(obs_no)["prob"]
+
+
+# --- Work Item 1: temporal split, net-of-cost P&L, bootstrap inference ---
+
+
+def _timed_contract(cid, t, res=1):
+    c = Contract(id=cid, features=[0.0], market_price=0.5, resolution=res)
+    c.metadata["close_time"] = t
+    return c
+
+
+def test_temporal_split_no_future_leak():
+    contracts = [_timed_contract(f"c{i}", t) for i, t in enumerate([5, 1, 9, 3, 7, 2])]
+    train, test = temporal_split(contracts, test_frac=1 / 3)
+    assert len(test) == 2 and len(train) == 4
+    max_train = max(c.metadata["close_time"] for c in train)
+    min_test = min(c.metadata["close_time"] for c in test)
+    assert min_test >= max_train  # every test market closes at/after all train markets
+    # Missing close_time is a hard error, not a silent random split.
+    try:
+        temporal_split([Contract(id="x", features=[0.0], market_price=0.5, resolution=1)], 0.5)
+        assert False, "expected ValueError for missing close_time"
+    except ValueError:
+        pass
+
+
+def test_simulate_pnl_cost_monotonicity_and_sign():
+    probs = np.array([0.9, 0.1])
+    prices = np.array([0.4, 0.6])
+    outs = np.array([1, 0])
+    pos = np.array([1.0, -1.0])
+    gross = simulate_pnl(probs, prices, outs, positions=pos, half_spread=0.0)
+    net = simulate_pnl(probs, prices, outs, positions=pos, half_spread=0.05)
+    assert np.all(net <= gross)             # cost can only reduce P&L
+    assert gross[0] > 0 and gross[1] > 0    # both bets were correct -> profit
+    # A correct YES bet bought below resolution makes money even after a fee.
+    one = simulate_pnl([0.9], [0.4], [1], positions=[1.0], half_spread=0.01, fee=0.0)
+    assert one[0] == (1 - 0.4) - 0.01
+
+
+def test_bootstrap_ci_deterministic_and_brackets():
+    rng = np.random.default_rng(0)
+    values = rng.normal(5.0, 1.0, size=500)
+    point, lo, hi = bootstrap_ci(values, seed=0)
+    assert lo < point < hi
+    assert (point, lo, hi) == bootstrap_ci(values, seed=0)  # deterministic given seed
+    # A clearly-positive sample has a CI strictly above 0.
+    assert bootstrap_ci(np.full(200, 3.0), seed=1)[1] > 0
+
+
+def test_paired_brier_diff_ci_sign():
+    # Forecaster reports the truth; market is a coin flip. Forecaster must win,
+    # so (Brier_market - Brier_forecaster) has a CI strictly above 0.
+    gen = SyntheticMarketGenerator(seed=2)
+    c = gen.generate(800)
+    outs = np.array([x.resolution for x in c])
+    truth = np.array([x.true_prob for x in c])
+    coin = np.full(len(c), 0.5)
+    point, lo, hi = paired_brier_diff_ci(coin, truth, outs, seed=0)
+    assert point > 0 and lo > 0
+
+
+def test_backtest_synthetic_pipeline_end_to_end():
+    # The hardened backtest must run end-to-end offline via the synthetic stand-in.
+    from examples.polymarket_backtest import (
+        assign_synthetic_close_times,
+        evaluate_split,
+        verdict_from_leads,
+    )
+
+    gen = SyntheticMarketGenerator(n_features=8, bias_strength=0.6, seed=0)
+    contracts = gen.generate(600, prefix="syn")
+    assign_synthetic_close_times(contracts, seed=0)
+    train, test = temporal_split(contracts, test_frac=0.3)
+    r = evaluate_split(train, test, half_spread=0.02, fee=0.0, seed=0)
+    assert r["n"] == len(test)
+    for key in ("paired_brier_diff", "net_pnl_per_trade", "brier_market", "edge_this_lead"):
+        assert key in r
+    verdict, why = verdict_from_leads({"synthetic": r}, min_n=10)
+    assert verdict in ("EDGE CONFIRMED", "NO EDGE")
+    # N floor guard fires loudly when the test set is too small to conclude.
+    assert verdict_from_leads({"synthetic": r}, min_n=10_000)[0] == "NO EDGE (insufficient N)"
 
 
 if __name__ == "__main__":

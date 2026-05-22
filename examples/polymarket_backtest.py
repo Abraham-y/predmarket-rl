@@ -1,28 +1,34 @@
-"""One-command backtest on real, resolved Polymarket markets.
+"""Backtest verdict on real, resolved Polymarket markets (Work Item 1).
 
-Fetches resolved markets (with a pre-resolution price snapshot from the CLOB),
-standardizes the activity features, trains the logistic forecaster, and scores
-it against the baselines and the market on real data.
+Turns the earlier "print a number" backtest into a defensible verdict:
 
-    python -m examples.polymarket_backtest            # default ~1200 markets
-    python -m examples.polymarket_backtest --limit 400
+  - temporal split (train on markets that closed before a cutoff, test after);
+  - net-of-cost P&L (configurable half-spread + fee);
+  - bootstrap confidence intervals on the paired Brier difference vs the market
+    and on net P&L per trade;
+  - robustness across several pre-close snapshot leads;
+  - a printed EDGE CONFIRMED / NO EDGE verdict, with a minimum-N guard.
 
-Needs outbound network (the Polymarket APIs). In a no-network sandbox it exits
-with a clear message rather than a traceback.
+    python -m examples.polymarket_backtest                      # live, needs network
+    python -m examples.polymarket_backtest --source synthetic   # offline smoke run
+
+The live run is the user's job (needs network). Offline it exits cleanly with
+the no-network message; `--source synthetic` exercises the whole pipeline with
+a synthetic stand-in so the machinery is verifiable without network.
 
 Honesty note: the only non-leaking features Polymarket exposes for a closed
-market are activity/liquidity signals (volume, liquidity, spread), which carry
-little information about the *outcome*. So do not expect to beat the market
-here -- the point is that the whole pipeline runs end-to-end on real,
-resolution-settled data and reports honest calibration. A genuine edge needs
-richer inputs (news, price-history shape, related markets), which slot into the
-same `Contract.features` with no downstream changes.
+market are activity/liquidity signals, which say little about the *outcome*. A
+NO EDGE verdict here is the expected, honest result for this feature set; a real
+edge needs richer inputs (news, price-history shape, related markets), which
+plug into the same `Contract.features`.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import time
 
 import matplotlib
 
@@ -33,88 +39,185 @@ from sklearn.preprocessing import StandardScaler
 
 from predmarket_env import (
     PolymarketAdapter,
-    RandomAgent,
-    ConstantAgent,
-    MarketFollowerAgent,
     LogisticForecaster,
+    SyntheticMarketGenerator,
     evaluate,
-    results_table,
+    simulate_pnl,
+    temporal_split,
+    paired_brier_diff_ci,
+    bootstrap_ci,
     metrics,
+    market_prices,
+    outcomes as outcomes_of,
 )
 
+DAY = 86_400.0
+RESULTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "results")
 
-def _standardize(train, test) -> None:
-    """Fit a scaler on train features and apply it to both splits, in place.
-    Polymarket activity features span very different scales (volume in the
-    thousands vs spread ~0.01), which a raw logistic model handles poorly."""
+
+def assign_synthetic_close_times(contracts, seed: int = 0) -> None:
+    """Give synthetic contracts monotonically increasing close times (+ jitter)
+    so `temporal_split` has something to order on. In place."""
+    rng = np.random.default_rng(seed)
+    base = time.time() - len(contracts) * 3600.0
+    for i, c in enumerate(contracts):
+        c.metadata["close_time"] = base + i * 3600.0 + float(rng.uniform(0, 1800.0))
+
+
+def evaluate_split(train, test, half_spread: float, fee: float, seed: int = 0) -> dict:
+    """Fit the forecaster on train, score it against the market on test, with CIs."""
     scaler = StandardScaler().fit(np.vstack([c.features for c in train]))
     for c in (*train, *test):
         c.features = scaler.transform(c.features.reshape(1, -1))[0]
 
+    fc = LogisticForecaster().fit(train)
+    res = evaluate(fc, test, reward="brier")
+    fc_probs = res["_probs"]
+    outs = res["_outcomes"]
+    mkt_probs = market_prices(test)
+
+    paired = paired_brier_diff_ci(mkt_probs, fc_probs, outs, seed=seed)  # market - forecaster
+    net = simulate_pnl(fc_probs, mkt_probs, outs, half_spread=half_spread, fee=fee)
+    net_ci = bootstrap_ci(net, np.mean, seed=seed)
+    gross = simulate_pnl(fc_probs, mkt_probs, outs, half_spread=0.0, fee=0.0)
+
+    edge = paired[1] > 0 and net_ci[1] > 0  # both lower bounds above 0
+    return {
+        "n": int(len(outs)),
+        "brier_market": metrics.brier_score(mkt_probs, outs),
+        "brier_forecaster": float(res["brier"]),
+        "ece_market": metrics.expected_calibration_error(mkt_probs, outs),
+        "ece_forecaster": float(res["ece"]),
+        "paired_brier_diff": {"point": paired[0], "lo": paired[1], "hi": paired[2]},
+        "net_pnl_per_trade": {"point": net_ci[0], "lo": net_ci[1], "hi": net_ci[2]},
+        "gross_pnl_per_trade": float(gross.mean()),
+        "edge_this_lead": bool(edge),
+        "_fc_probs": fc_probs,
+        "_mkt_probs": mkt_probs,
+        "_outcomes": outs,
+    }
+
+
+def verdict_from_leads(per_lead: dict, min_n: int) -> tuple[str, str]:
+    """EDGE CONFIRMED iff a majority of leads show edge AND every lead clears the
+    N floor. Returns (verdict, explanation)."""
+    leads = list(per_lead.values())
+    min_seen = min(r["n"] for r in leads)
+    if min_seen < min_n:
+        return (
+            "NO EDGE (insufficient N)",
+            f"smallest test set has N={min_seen} < floor {min_n}; cannot conclude. "
+            "Fetch more markets (larger --limit) before trusting any verdict.",
+        )
+    n_edge = sum(r["edge_this_lead"] for r in leads)
+    if n_edge > len(leads) / 2:
+        return ("EDGE CONFIRMED", f"edge held at {n_edge}/{len(leads)} snapshot leads.")
+    return ("NO EDGE", f"edge held at only {n_edge}/{len(leads)} snapshot leads.")
+
+
+def _fetch_for_lead(args, lead_days: float):
+    adapter = PolymarketAdapter(with_price_history=True, snapshot_lead_seconds=lead_days * DAY)
+    contracts = adapter.fetch_resolved(limit=args.limit)
+    # Keep markets whose snapshot gave a real (non-degenerate) pre-resolution price.
+    return [c for c in contracts if 0.02 < c.market_price < 0.98 and c.metadata.get("close_time")]
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--limit", type=int, default=1200, help="resolved markets to fetch")
+    ap.add_argument("--source", choices=["polymarket", "synthetic"], default="polymarket")
+    ap.add_argument("--limit", type=int, default=1500, help="resolved markets to fetch (per lead)")
+    ap.add_argument("--leads", default="1,3,7", help="snapshot leads in days, comma-separated (live only)")
+    ap.add_argument("--half-spread", type=float, default=0.02, help="per-unit execution cost")
+    ap.add_argument("--fee", type=float, default=0.0)
     ap.add_argument("--test-frac", type=float, default=0.3)
+    ap.add_argument("--min-n", type=int, default=300, help="minimum test markets to conclude")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
-    adapter = PolymarketAdapter(with_price_history=True)
-    print(f"Fetching up to {args.limit} resolved Polymarket markets (with price snapshots)...")
-    try:
-        contracts = adapter.fetch_resolved(limit=args.limit)
-    except RuntimeError as e:
-        print(f"\n{e}\n")
+    leads = [float(x) for x in args.leads.split(",") if x.strip()]
+    per_lead: dict = {}
+
+    if args.source == "synthetic":
+        print("SYNTHETIC stand-in (no network) -- exercises the pipeline, not a real verdict.\n")
+        gen = SyntheticMarketGenerator(n_features=8, bias_strength=0.6, seed=args.seed)
+        contracts = gen.generate(args.limit, prefix="syn")
+        assign_synthetic_close_times(contracts, seed=args.seed)
+        train, test = temporal_split(contracts, args.test_frac)
+        per_lead["synthetic"] = evaluate_split(train, test, args.half_spread, args.fee, args.seed)
+    else:
+        print(f"Fetching resolved Polymarket markets at leads {leads} days (needs network)...\n")
+        for lead in leads:
+            try:
+                contracts = _fetch_for_lead(args, lead)
+            except RuntimeError as e:
+                print(f"{e}\n")
+                raise SystemExit(1)
+            if len(contracts) < 10:
+                print(f"lead {lead}d: only {len(contracts)} usable markets; try a larger --limit.")
+                continue
+            train, test = temporal_split(contracts, args.test_frac)
+            per_lead[f"{lead:g}d"] = evaluate_split(train, test, args.half_spread, args.fee, args.seed)
+
+    if not per_lead:
+        print("No usable data at any lead. Increase --limit or check connectivity.")
         raise SystemExit(1)
 
-    # Keep only markets whose snapshot gave a real, non-degenerate pre-resolution
-    # price -- otherwise market_price is the settled 0/1 and there is nothing to beat.
-    contracts = [c for c in contracts if 0.02 < c.market_price < 0.98]
-    if len(contracts) < 50:
-        print(f"Only {len(contracts)} usable markets after filtering; try a larger --limit.")
-        raise SystemExit(1)
+    # Report.
+    print(f"{'lead':<10}{'N':>6}{'brier_mkt':>11}{'brier_fc':>10}{'dBrier [lo, hi]':>26}{'net/trade [lo, hi]':>28}")
+    print("-" * 91)
+    for lead, r in per_lead.items():
+        db = r["paired_brier_diff"]
+        npt = r["net_pnl_per_trade"]
+        dbrier = f"{db['point']:+.4f} [{db['lo']:+.4f},{db['hi']:+.4f}]"
+        netpt = f"{npt['point']:+.4f} [{npt['lo']:+.4f},{npt['hi']:+.4f}]"
+        print(
+            f"{lead:<10}{r['n']:>6}{r['brier_market']:>11.4f}"
+            f"{r['brier_forecaster']:>10.4f}{dbrier:>26}{netpt:>28}"
+        )
 
-    rng = np.random.default_rng(args.seed)
-    rng.shuffle(contracts)
-    n_test = max(20, int(args.test_frac * len(contracts)))
-    test, train = contracts[:n_test], contracts[n_test:]
-    _standardize(train, test)
-    print(f"Loaded {len(contracts)} markets -> {len(train)} train / {len(test)} test.\n")
-
-    agents = [
-        RandomAgent(seed=args.seed).fit(train),
-        ConstantAgent().fit(train),
-        MarketFollowerAgent().fit(train),
-        LogisticForecaster().fit(train),
-    ]
-    rows = [evaluate(a, test, reward="brier") for a in agents]
-    print(results_table(rows))
-
-    market = next(r for r in rows if r["agent"] == "market")
-    fc = next(r for r in rows if r["agent"] == "forecaster")
-    delta = market["brier"] - fc["brier"]
-    verdict = "beats" if delta > 0 else "does not beat"
+    verdict, why = verdict_from_leads(per_lead, args.min_n)
+    print(f"\nVERDICT: {verdict}\n  {why}")
     print(
-        f"\nForecaster {verdict} the market on Brier "
-        f"({fc['brier']:.4f} vs {market['brier']:.4f}). "
-        f"P&L {fc['total_pnl']:+.2f} over {fc['n']} real markets."
+        "  (dBrier = Brier_market - Brier_forecaster; positive favors the forecaster. "
+        "Edge needs both lower bounds > 0.)"
     )
 
+    # Persist config + results.
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_json = os.path.join(RESULTS_DIR, f"backtest_{stamp}.json")
+    payload = {
+        "config": vars(args),
+        "verdict": verdict,
+        "explanation": why,
+        "per_lead": {
+            k: {kk: vv for kk, vv in r.items() if not kk.startswith("_")}
+            for k, r in per_lead.items()
+        },
+    }
+    with open(out_json, "w") as f:
+        json.dump(payload, f, indent=2)
+    print(f"\nWrote {out_json}")
+
+    # One calibration plot from the first lead.
+    first = next(iter(per_lead.values()))
     plt.figure(figsize=(6, 6))
     plt.plot([0, 1], [0, 1], "k--", lw=1, label="perfect calibration")
-    for r, color in [(market, "tab:orange"), (fc, "tab:blue")]:
-        rc = metrics.reliability_curve(r["_probs"], r["_outcomes"], n_bins=8)
-        plt.plot(rc["mean_pred"], rc["obs_freq"], "o-", color=color,
-                 label=f"{r['agent']} (ECE={r['ece']:.3f})")
+    for probs, color, label, ece in [
+        (first["_mkt_probs"], "tab:orange", "market", first["ece_market"]),
+        (first["_fc_probs"], "tab:blue", "forecaster", first["ece_forecaster"]),
+    ]:
+        rc = metrics.reliability_curve(probs, first["_outcomes"], n_bins=8)
+        plt.plot(rc["mean_pred"], rc["obs_freq"], "o-", color=color, label=f"{label} (ECE={ece:.3f})")
     plt.xlabel("mean predicted probability")
     plt.ylabel("observed frequency")
-    plt.title(f"Polymarket backtest: market vs forecaster ({len(test)} resolved markets)")
+    plt.title(f"Backtest calibration ({args.source}, N={first['n']})")
     plt.legend(loc="upper left")
     plt.grid(alpha=0.3)
-    out = os.path.join(os.path.dirname(__file__), "polymarket_backtest.png")
+    out_png = os.path.join(os.path.dirname(__file__), "polymarket_backtest.png")
     plt.tight_layout()
-    plt.savefig(out, dpi=130)
-    print(f"\nSaved calibration plot to {out}")
+    plt.savefig(out_png, dpi=130)
+    print(f"Saved calibration plot to {out_png}")
 
 
 if __name__ == "__main__":

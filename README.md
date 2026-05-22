@@ -17,8 +17,10 @@ python -m examples.multiagent_demo   # many agents trading one shared LMSR marke
 python -m examples.manipulation_demo # an adversary tries to move the market and loses (Phase 3)
 python tests/test_env.py             # sanity tests (or: python -m pytest -q)
 
+python -m examples.polymarket_backtest --source synthetic   # offline: exercise the backtest pipeline
+
 # Needs network (the Polymarket APIs):
-python -m examples.polymarket_backtest --limit 800   # backtest the forecaster on real resolved markets
+python -m examples.polymarket_backtest --limit 1500   # temporal-split backtest with CIs + EDGE/NO-EDGE verdict
 ```
 (Set `PYTHONPATH=.` from the repo root.)
 
