@@ -365,31 +365,40 @@ class PolymarketAdapter(MarketDataAdapter):
         )
         return payload.get("history", []) if isinstance(payload, dict) else []
 
-    def _apply_price_snapshot(self, contract: Contract, market: dict) -> None:
+    def _apply_price_snapshot(self, contract: Contract, market: dict) -> bool:
         """Replace a resolved contract's degenerate settled price with a real
-        pre-resolution snapshot, in place. Best-effort: leaves it unchanged if
-        the token id or history is unavailable."""
+        pre-resolution snapshot, in place. Returns True if a snapshot was
+        applied; best-effort, leaves the price unchanged (returns False) if the
+        token id or price history is unavailable."""
         token_id = yes_token_id_from_market(market)
         if token_id is None:
-            return
+            return False
         close_ts = parse_iso_to_unix(market.get("endDate") or market.get("endDateIso") or market.get("closedTime"))
         target_ts = (close_ts - self.snapshot_lead_seconds) if close_ts is not None else None
         snap = price_from_history(self._price_history(token_id), target_ts)
-        if snap is not None:
-            contract.market_price = float(np.clip(snap, 1e-6, 1 - 1e-6))
-            contract.metadata["price_is_pre_resolution_snapshot"] = True
-            contract.metadata["snapshot_lead_seconds"] = self.snapshot_lead_seconds
+        if snap is None:
+            return False
+        contract.market_price = float(np.clip(snap, 1e-6, 1 - 1e-6))
+        contract.metadata["price_is_pre_resolution_snapshot"] = True
+        contract.metadata["snapshot_lead_seconds"] = self.snapshot_lead_seconds
+        return True
 
     def _fetch(self, closed: bool, limit: int, snapshot: bool) -> list[Contract]:
         markets = self._get_markets(closed=closed, limit=limit)
+        # Funnel counters so a caller can see where markets are lost.
+        stats = {"raw": len(markets), "binary": 0, "resolved": 0, "snapshotted": 0}
         contracts: list[Contract] = []
         for m in markets:
             c = contract_from_polymarket_market(m)
             if c is None:
-                continue
-            if snapshot and c.is_resolved:
-                self._apply_price_snapshot(c, m)
+                continue  # not a binary Yes/No market
+            stats["binary"] += 1
+            if c.is_resolved:
+                stats["resolved"] += 1
+            if snapshot and c.is_resolved and self._apply_price_snapshot(c, m):
+                stats["snapshotted"] += 1
             contracts.append(c)
+        self.last_stats = stats
         return contracts
 
     def fetch_resolved(self, limit: int = 500) -> list[Contract]:
