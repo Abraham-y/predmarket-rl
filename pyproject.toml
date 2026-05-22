@@ -1,0 +1,14 @@
+[project]
+name = "predmarket-rl"
+version = "0.1.0"
+description = "A reward-hack-resistant RL environment for forecasting agents, anchored to prediction-market resolution."
+requires-python = ">=3.10"
+dependencies = ["numpy", "scikit-learn", "matplotlib"]
+
+[project.optional-dependencies]
+# Only needed for the real Claude-backed LLMForecaster; everything else runs
+# offline with no network. See predmarket_env/llm.py.
+llm = ["anthropic"]
+
+[tool.setuptools.packages.find]
+include = ["predmarket_env*"]

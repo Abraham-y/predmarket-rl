@@ -1,0 +1,395 @@
+"""Data sources for the environment.
+
+Three ways to get Contracts:
+
+1. SyntheticMarketGenerator  -- runs anywhere, no network. Has a known latent
+   true probability per contract, so you can measure calibration exactly and
+   verify the whole pipeline. It deliberately injects a *market bias* (a
+   favorite-longshot style distortion) so that a good forecaster has a real,
+   measurable edge over the market price. This is what proves the thesis
+   offline.
+
+2. CSVReplayAdapter  -- load your own resolved markets from a CSV (e.g. the
+   Kalshi history you already have). Backtesting only, no live calls.
+
+3. MarketDataAdapter subclasses (Kalshi / Polymarket)  -- the live interface.
+   These are intentionally stubs here: filling them in needs network access to
+   the exchange APIs, which you run locally. The point is that everything
+   downstream consumes `list[Contract]`, so plugging these in changes nothing
+   else.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from abc import ABC, abstractmethod
+from typing import Optional
+
+import numpy as np
+
+from .markets import Contract
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+class SyntheticMarketGenerator:
+    """Generate resolved synthetic contracts with a known latent truth.
+
+    The latent true probability is a logistic function of the features. The
+    market price is a biased, noisy view of that truth: we apply a
+    favorite-longshot distortion (markets tend to overprice longshots and
+    underprice favorites) plus observation noise. A forecaster that learns the
+    features -> outcome mapping can therefore beat the market on both
+    calibration and P&L, which is exactly the signal we want to demonstrate.
+    """
+
+    def __init__(
+        self,
+        n_features: int = 8,
+        bias_strength: float = 0.6,
+        price_noise: float = 0.05,
+        seed: int | None = 0,
+    ) -> None:
+        self.n_features = n_features
+        self.bias_strength = bias_strength
+        self.price_noise = price_noise
+        self.rng = np.random.default_rng(seed)
+        # Fixed "world" weights mapping features to the true log-odds.
+        self.weights = self.rng.normal(0, 1.0, size=n_features)
+        self.intercept = 0.0
+
+    def _true_prob(self, x: np.ndarray) -> np.ndarray:
+        return _sigmoid(x @ self.weights + self.intercept)
+
+    def _biased_price(self, p: np.ndarray) -> np.ndarray:
+        # Favorite-longshot bias: pull prices toward 0.5 in log-odds space,
+        # then add noise. Markets look less confident than the truth.
+        logodds = np.log(p / (1 - p))
+        distorted = logodds * (1.0 - self.bias_strength)
+        distorted = distorted + self.rng.normal(0, self.price_noise, size=p.shape)
+        return np.clip(_sigmoid(distorted), 1e-4, 1 - 1e-4)
+
+    def generate(self, n: int, prefix: str = "syn") -> list[Contract]:
+        X = self.rng.normal(0, 1.0, size=(n, self.n_features))
+        p_true = self._true_prob(X)
+        price = self._biased_price(p_true)
+        res = (self.rng.random(n) < p_true).astype(int)
+        return [
+            Contract(
+                id=f"{prefix}-{i}",
+                features=X[i],
+                market_price=float(price[i]),
+                resolution=int(res[i]),
+                true_prob=float(p_true[i]),
+            )
+            for i in range(n)
+        ]
+
+
+class MarketDataAdapter(ABC):
+    """Interface for a live market data source.
+
+    Subclass this with a real API client. Keep the return type as
+    list[Contract] and the rest of the library works unchanged.
+    """
+
+    @abstractmethod
+    def fetch_resolved(self, limit: int = 500) -> list[Contract]:
+        """Return recently resolved contracts (for training / backtesting)."""
+
+    @abstractmethod
+    def fetch_open(self, limit: int = 100) -> list[Contract]:
+        """Return currently open contracts (for live forecasting / paper trade)."""
+
+
+class KalshiAdapter(MarketDataAdapter):
+    """Stub. Implement locally where you have network access to Kalshi.
+
+    Sketch:
+        - auth, GET /markets (filter by status), GET /markets/{ticker}/history
+        - build `features` from price history, volume, time-to-close, and the
+          prices of correlated markets (your causal-graph idea lives here)
+        - market_price = last yes price / 100
+        - resolution from the settled result
+    """
+
+    def fetch_resolved(self, limit: int = 500) -> list[Contract]:
+        raise NotImplementedError(
+            "Plug in the Kalshi API client locally. This sandbox has no network "
+            "access to the exchange. The rest of the pipeline is ready for it."
+        )
+
+    def fetch_open(self, limit: int = 100) -> list[Contract]:
+        raise NotImplementedError("See fetch_resolved.")
+
+
+def _as_list(value) -> list:
+    """Polymarket encodes `outcomes`/`outcomePrices` as JSON-string fields
+    (e.g. '["Yes", "No"]'). Accept either the raw list or that string."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def _to_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _binary_yes_index(market: dict) -> Optional[int]:
+    """Index of the YES outcome for a binary Yes/No market, or None if the
+    market is not a clean two-way Yes/No. Shared by the contract mapper and the
+    token-id lookup so they always agree on which side is YES."""
+    outcomes = [str(o).strip().lower() for o in _as_list(market.get("outcomes"))]
+    if len(outcomes) != 2 or "yes" not in outcomes:
+        return None
+    return outcomes.index("yes")
+
+
+def yes_token_id_from_market(market: dict) -> Optional[str]:
+    """The CLOB token id of the YES share, used to query price history. Pure."""
+    yes_idx = _binary_yes_index(market)
+    token_ids = _as_list(market.get("clobTokenIds"))
+    if yes_idx is None or len(token_ids) <= yes_idx:
+        return None
+    return str(token_ids[yes_idx])
+
+
+def parse_iso_to_unix(value) -> Optional[float]:
+    """ISO-8601 timestamp (with optional trailing 'Z') -> unix seconds, or None."""
+    if not value:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def price_from_history(history: list[dict], target_ts: Optional[float]) -> Optional[float]:
+    """Pick a YES price from a CLOB price-history series. Pure (offline-testable).
+
+    Each point is `{"t": <unix seconds>, "p": <price>}`. Returns the price of
+    the latest point at or before `target_ts` (the most recent quote as of that
+    moment); if every point is after `target_ts`, returns the earliest point. If
+    `target_ts` is None, returns the last (most recent) point. None for an empty
+    series.
+    """
+    points = sorted(
+        ({"t": _to_float(h.get("t"), default=float("nan")), "p": _to_float(h.get("p"), default=float("nan"))}
+         for h in history),
+        key=lambda h: h["t"],
+    )
+    points = [h for h in points if np.isfinite(h["t"]) and np.isfinite(h["p"])]
+    if not points:
+        return None
+    if target_ts is None:
+        return float(points[-1]["p"])
+    eligible = [h for h in points if h["t"] <= target_ts]
+    chosen = eligible[-1] if eligible else points[0]
+    return float(chosen["p"])
+
+
+def contract_from_polymarket_market(market: dict) -> Optional[Contract]:
+    """Map one Polymarket Gamma `markets` record to a Contract, or None to skip.
+
+    Pure (no network) so it can be unit-tested on captured JSON. Skips markets
+    that are not binary Yes/No or whose YES side cannot be identified.
+
+    The features are the observable, non-leaking numeric signals the API
+    exposes (liquidity, volume, spread, best bid/ask). `market_price` is the
+    YES price; `resolution` is set only for closed markets that have settled to
+    a 0/1 YES price.
+
+    Caveat for backtesting: a *closed* market's `outcomePrices` are the settled
+    0/1 values, so `market_price` then equals `resolution`. To measure a real
+    edge over the market you want a YES price snapshot from *before* resolution.
+    `PolymarketAdapter(with_price_history=True)` fills that in from the CLOB
+    price-history endpoint; this function falls back to `lastTradePrice` if a
+    snapshot is not supplied. The feature/label plumbing here is otherwise ready
+    to score.
+    """
+    prices = [_to_float(p, default=float("nan")) for p in _as_list(market.get("outcomePrices"))]
+    yes_idx = _binary_yes_index(market)
+    if yes_idx is None or len(prices) != 2:
+        return None  # only binary Yes/No markets
+    yes_price = prices[yes_idx]
+    if not np.isfinite(yes_price):
+        return None
+
+    closed = bool(market.get("closed", False))
+    resolution: Optional[int] = None
+    if closed and (yes_price <= 0.02 or yes_price >= 0.98):
+        resolution = int(yes_price >= 0.5)
+
+    # Prefer a live last-trade price over a degenerate settled price when present.
+    last = market.get("lastTradePrice")
+    market_price = _to_float(last, default=yes_price) if last is not None else yes_price
+
+    # Activity/liquidity signals only. We deliberately exclude bestBid/bestAsk:
+    # on a closed market those are post-resolution quotes sitting at the settled
+    # value, so they would leak the outcome into the features and fake an edge.
+    # A real edge needs non-leaking inputs (news, price-history shape, related
+    # markets) -- those plug in here without changing anything downstream.
+    features = np.array(
+        [
+            _to_float(market.get("liquidityNum", market.get("liquidity"))),
+            _to_float(market.get("volumeNum", market.get("volume"))),
+            _to_float(market.get("volume24hr")),
+            _to_float(market.get("spread")),
+        ],
+        dtype=float,
+    )
+    return Contract(
+        id=str(market.get("id") or market.get("conditionId") or market.get("slug")),
+        features=features,
+        market_price=market_price,
+        resolution=resolution,
+        context=market.get("question"),
+        metadata={"slug": market.get("slug"), "closed": closed, "venue": "polymarket"},
+    )
+
+
+class PolymarketAdapter(MarketDataAdapter):
+    """Live adapter for Polymarket's public APIs (no auth required).
+
+    Market metadata comes from the Gamma API (`GET {gamma}/markets`), mapped via
+    `contract_from_polymarket_market`. For *resolved* markets the settled price
+    is a degenerate 0/1, so with `with_price_history=True` (the default) the
+    adapter also queries the CLOB price-history endpoint for the YES token and
+    overwrites `market_price` with a snapshot from `snapshot_lead_seconds`
+    before close. That gives a genuine pre-resolution price for backtesting:
+    something a forecaster can actually have an edge over.
+
+    Needs outbound network, so it raises a clear error in a no-network sandbox;
+    the parsing and snapshot-selection it depends on (`contract_from_polymarket_market`,
+    `yes_token_id_from_market`, `price_from_history`) are pure and offline-tested.
+    """
+
+    BASE_URL = "https://gamma-api.polymarket.com"
+    CLOB_URL = "https://clob.polymarket.com"
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        clob_url: str | None = None,
+        with_price_history: bool = True,
+        snapshot_lead_seconds: float = 86_400.0,  # one day before close
+        fidelity_minutes: int = 60,
+        timeout: float = 20.0,
+    ) -> None:
+        self.base_url = (base_url or self.BASE_URL).rstrip("/")
+        self.clob_url = (clob_url or self.CLOB_URL).rstrip("/")
+        self.with_price_history = with_price_history
+        self.snapshot_lead_seconds = snapshot_lead_seconds
+        self.fidelity_minutes = fidelity_minutes
+        self.timeout = timeout
+
+    def _get_json(self, url: str):
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as e:  # pragma: no cover - needs network
+            raise RuntimeError(
+                f"Could not reach Polymarket at {url} ({e}). This sandbox has no "
+                "network; run where outbound HTTPS is allowed."
+            ) from e
+
+    def _get_markets(self, params: dict) -> list[dict]:
+        payload = self._get_json(f"{self.base_url}/markets?" + urllib.parse.urlencode(params))
+        # The endpoint returns a bare list, or {"data": [...]} depending on version.
+        return payload.get("data", payload) if isinstance(payload, dict) else payload
+
+    def _price_history(self, token_id: str) -> list[dict]:
+        payload = self._get_json(
+            f"{self.clob_url}/prices-history?"
+            + urllib.parse.urlencode({"market": token_id, "interval": "max", "fidelity": self.fidelity_minutes})
+        )
+        return payload.get("history", []) if isinstance(payload, dict) else []
+
+    def _apply_price_snapshot(self, contract: Contract, market: dict) -> None:
+        """Replace a resolved contract's degenerate settled price with a real
+        pre-resolution snapshot, in place. Best-effort: leaves it unchanged if
+        the token id or history is unavailable."""
+        token_id = yes_token_id_from_market(market)
+        if token_id is None:
+            return
+        close_ts = parse_iso_to_unix(market.get("endDate") or market.get("endDateIso") or market.get("closedTime"))
+        target_ts = (close_ts - self.snapshot_lead_seconds) if close_ts is not None else None
+        snap = price_from_history(self._price_history(token_id), target_ts)
+        if snap is not None:
+            contract.market_price = float(np.clip(snap, 1e-6, 1 - 1e-6))
+            contract.metadata["price_is_pre_resolution_snapshot"] = True
+            contract.metadata["snapshot_lead_seconds"] = self.snapshot_lead_seconds
+
+    def _fetch(self, closed: bool, limit: int, snapshot: bool) -> list[Contract]:
+        markets = self._get_markets(
+            {"closed": str(closed).lower(), "limit": limit, "order": "volume", "ascending": "false"}
+        )
+        contracts: list[Contract] = []
+        for m in markets:
+            c = contract_from_polymarket_market(m)
+            if c is None:
+                continue
+            if snapshot and c.is_resolved:
+                self._apply_price_snapshot(c, m)
+            contracts.append(c)
+        return contracts
+
+    def fetch_resolved(self, limit: int = 500) -> list[Contract]:
+        contracts = self._fetch(closed=True, limit=limit, snapshot=self.with_price_history)
+        return [c for c in contracts if c.is_resolved]
+
+    def fetch_open(self, limit: int = 100) -> list[Contract]:
+        # Open markets already have a live price; no snapshot needed.
+        return self._fetch(closed=False, limit=limit, snapshot=False)
+
+
+class CSVReplayAdapter:
+    """Load resolved contracts from a CSV for offline backtesting.
+
+    Expected columns: id, market_price, resolution, and any number of feature
+    columns named feat_0, feat_1, ... Optional: context.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def fetch_resolved(self, limit: int | None = None) -> list[Contract]:
+        contracts: list[Contract] = []
+        with open(self.path, newline="") as f:
+            reader = csv.DictReader(f)
+            feat_cols = sorted(
+                [c for c in reader.fieldnames or [] if c.startswith("feat_")],
+                key=lambda c: int(c.split("_")[1]),
+            )
+            for row in reader:
+                feats = np.array([float(row[c]) for c in feat_cols])
+                contracts.append(
+                    Contract(
+                        id=row["id"],
+                        features=feats,
+                        market_price=float(row["market_price"]),
+                        resolution=int(row["resolution"]),
+                        context=row.get("context"),
+                    )
+                )
+                if limit is not None and len(contracts) >= limit:
+                    break
+        return contracts
