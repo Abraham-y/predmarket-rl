@@ -410,14 +410,17 @@ class PolymarketAdapter(MarketDataAdapter):
         (returns False, never raises) if the token id, window, or history is
         unavailable."""
         token_id = yes_token_id_from_market(market)
-        start_ts, close_ts = self._market_window(market)
+        _, close_ts = self._market_window(market)
         if token_id is None or close_ts is None:
             return False
+        # Only the window around the snapshot target is needed -- the CLOB caps
+        # how long a startTs/endTs range can be for a given fidelity.
+        target = close_ts - self.snapshot_lead_seconds
         try:
-            hist = self._price_history(token_id, start_ts, close_ts)
+            hist = self._price_history(token_id, target - 3 * 86_400.0, close_ts)
         except RuntimeError:
             return False
-        snap = price_from_history(hist, close_ts - self.snapshot_lead_seconds)
+        snap = price_from_history(hist, target)
         if snap is None:
             return False
         contract.market_price = float(np.clip(snap, 1e-6, 1 - 1e-6))
@@ -434,6 +437,9 @@ class PolymarketAdapter(MarketDataAdapter):
         raw = self._get_markets(closed=True, limit=limit)
         out: dict[float, list[Contract]] = {lead: [] for lead in leads_seconds}
         stats = {"raw": len(raw), "binary": 0, "resolved": 0, "with_history": 0, "snapshot_errors": 0}
+        # One window covering every lead (the CLOB caps how long a range can be),
+        # so a single history fetch serves all leads.
+        max_lead = max(leads_seconds) if leads_seconds else 0.0
         for m in raw:
             base = contract_from_polymarket_market(m)
             if base is None:
@@ -443,11 +449,11 @@ class PolymarketAdapter(MarketDataAdapter):
                 continue
             stats["resolved"] += 1
             token_id = yes_token_id_from_market(m)
-            start_ts, close_ts = self._market_window(m)
+            _, close_ts = self._market_window(m)
             if token_id is None or close_ts is None:
                 continue
             try:
-                hist = self._price_history(token_id, start_ts, close_ts)
+                hist = self._price_history(token_id, close_ts - max_lead - 3 * 86_400.0, close_ts)
             except RuntimeError:
                 stats["snapshot_errors"] += 1
                 continue
