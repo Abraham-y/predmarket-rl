@@ -142,10 +142,12 @@ def _diagnose(args) -> None:
         tok = yes_token_id_from_market(m)
         if not tok:
             continue
-        start_ts, close_ts = adapter._market_window(m)
+        _, close_ts = adapter._market_window(m)
         t0 = time.perf_counter()
         try:
-            hist = adapter._price_history(tok, start_ts, close_ts)
+            # Narrow window around the snapshot region, matching the real fetch
+            # (the CLOB rejects long ranges).
+            hist = adapter._price_history(tok, close_ts - 10 * DAY, close_ts)
             dt = time.perf_counter() - t0
             print(f"  {str(m.get('slug') or m.get('id'))[:40]}: {len(hist)} points in {dt:.1f}s")
             if hist:
